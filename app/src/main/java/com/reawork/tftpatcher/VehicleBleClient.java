@@ -185,6 +185,223 @@ final class VehicleBleClient {
         return otaInProgress;
     }
 
+    int getNegotiatedMtu() {
+        return negotiatedMtu;
+    }
+
+    int getSessionCounter() {
+        return counter;
+    }
+
+    interface TelemetryBatchListener {
+        void onBlockResult(
+                VehicleTelemetryProtocol.ReadBlock block,
+                VehicleTelemetryProtocol.RegisterReadResult result,
+                int completedSteps,
+                int totalSteps
+        );
+
+        void onUnmatchedFrame(int replyCounter, byte[] plainFrame);
+    }
+
+    /**
+     * Strictly read-only sequential register reader for live telemetry & full register dumps.
+     * Always uses disconnectOnTimeout=false so unmapped registers or absent boards never drop BLE.
+     */
+    CompletableFuture<java.util.List<VehicleTelemetryProtocol.RegisterReadResult>> readTelemetryBlocks(
+            java.util.List<VehicleTelemetryProtocol.ReadBlock> blocks,
+            int timeoutMs,
+            boolean fallbackToSingleOnFailure,
+            boolean skipSilentSecondaryBoards,
+            java.util.concurrent.atomic.AtomicBoolean cancelled,
+            TelemetryBatchListener batchListener
+    ) {
+        CompletableFuture<java.util.List<VehicleTelemetryProtocol.RegisterReadResult>> future =
+                new CompletableFuture<>();
+        if (blocks == null || blocks.isEmpty()) {
+            future.complete(java.util.Collections.emptyList());
+            return future;
+        }
+        final BluetoothGatt activeGatt;
+        synchronized (this) {
+            if (!authenticated || gatt == null) {
+                future.completeExceptionally(new IllegalStateException("车辆尚未完成 Encryption2 认证"));
+                return future;
+            }
+            if (otaInProgress || pending != null) {
+                future.completeExceptionally(new IllegalStateException("已有固件或诊断操作正在执行"));
+                return future;
+            }
+            otaInProgress = true;
+            activeGatt = gatt;
+        }
+
+        final java.util.List<VehicleTelemetryProtocol.ReadBlock> work = new java.util.ArrayList<>(blocks);
+        Thread thread = new Thread(() -> {
+            java.util.List<VehicleTelemetryProtocol.RegisterReadResult> results = new java.util.ArrayList<>();
+            java.util.Map<Integer, Integer> consecutiveBoardFailures = new java.util.HashMap<>();
+            java.util.Set<Integer> respondedBoards = new java.util.HashSet<>();
+            int totalSteps = work.size();
+            int completedSteps = 0;
+            try {
+                for (VehicleTelemetryProtocol.ReadBlock block : work) {
+                    if ((cancelled != null && cancelled.get()) || !authenticated || gatt != activeGatt) {
+                        break;
+                    }
+                    int board = block.boardId & 0xFF;
+                    if (skipSilentSecondaryBoards
+                            && board != DIS_BOARD_ID
+                            && !respondedBoards.contains(board)
+                            && consecutiveBoardFailures.getOrDefault(board, 0) >= 2) {
+                        completedSteps++;
+                        continue;
+                    }
+                    VehicleTelemetryProtocol.RegisterReadResult res = executeSingleReadBlock(
+                            activeGatt,
+                            block,
+                            timeoutMs,
+                            batchListener
+                    );
+                    results.add(res);
+                    completedSteps++;
+                    if (batchListener != null) {
+                        batchListener.onBlockResult(block, res, completedSteps, totalSteps);
+                    }
+                    if (res.isSuccess()) {
+                        respondedBoards.add(board);
+                        consecutiveBoardFailures.put(board, 0);
+                    } else {
+                        consecutiveBoardFailures.put(
+                                board,
+                                consecutiveBoardFailures.getOrDefault(board, 0) + 1
+                        );
+                    }
+
+                    boolean needFallback = fallbackToSingleOnFailure
+                            && board == DIS_BOARD_ID
+                            && (!res.isSuccess() || res.payload.length < block.byteLength)
+                            && block.regLengths != null
+                            && block.regLengths.length > 1;
+                    if (needFallback) {
+                        for (VehicleTelemetryProtocol.ReadBlock single : block.splitSingleRegisters()) {
+                            if ((cancelled != null && cancelled.get()) || !authenticated || gatt != activeGatt) {
+                                break;
+                            }
+                            sleepQuietly(15L);
+                            VehicleTelemetryProtocol.RegisterReadResult singleRes = executeSingleReadBlock(
+                                    activeGatt,
+                                    single,
+                                    timeoutMs,
+                                    batchListener
+                            );
+                            results.add(singleRes);
+                            if (batchListener != null) {
+                                batchListener.onBlockResult(single, singleRes, completedSteps, totalSteps);
+                            }
+                        }
+                    }
+                    if (completedSteps < totalSteps) {
+                        sleepQuietly(15L);
+                    }
+                }
+                synchronized (VehicleBleClient.this) {
+                    if (gatt == activeGatt) {
+                        otaInProgress = false;
+                    }
+                }
+                future.complete(results);
+            } catch (Throwable error) {
+                synchronized (VehicleBleClient.this) {
+                    if (gatt == activeGatt) {
+                        otaInProgress = false;
+                    }
+                }
+                future.completeExceptionally(error);
+            }
+        }, "ninebot-telemetry-read");
+        thread.setDaemon(true);
+        thread.start();
+        return future;
+    }
+
+    private VehicleTelemetryProtocol.RegisterReadResult executeSingleReadBlock(
+            BluetoothGatt expectedGatt,
+            VehicleTelemetryProtocol.ReadBlock block,
+            int timeoutMs,
+            TelemetryBatchListener batchListener
+    ) {
+        byte[] txPlain = VehicleTelemetryProtocol.buildReadRequest(
+                block.boardId,
+                block.startReg,
+                block.byteLength
+        );
+        long startNs = System.nanoTime();
+        Pending request = null;
+        try {
+            synchronized (this) {
+                if (!authenticated || gatt == null || gatt != expectedGatt) {
+                    throw new IllegalStateException("Bluetooth disconnected");
+                }
+                request = newPending(
+                        frame -> VehicleTelemetryProtocol.isReadReply(frame, block.boardId, block.startReg),
+                        timeoutMs,
+                        false,
+                        false
+                );
+            }
+            if (batchListener != null) {
+                final Pending observedRequest = request;
+                request.interim = frame -> batchListener.onUnmatchedFrame(observedRequest.replyCounter, frame);
+            }
+            sendEncryptedRequest(txPlain, request);
+            byte[] rxPlain = request.future.get();
+            long elapsedMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+            byte[] payload = VehicleTelemetryProtocol.extractReadPayload(rxPlain);
+            return new VehicleTelemetryProtocol.RegisterReadResult(
+                    block.boardId,
+                    block.startReg,
+                    block.byteLength,
+                    block.name,
+                    txPlain,
+                    rxPlain,
+                    payload,
+                    elapsedMs,
+                    request.requestCounter,
+                    request.replyCounter,
+                    null
+            );
+        } catch (Throwable error) {
+            if (request != null) {
+                completeExceptionally(request, error);
+            }
+            long elapsedMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+            return new VehicleTelemetryProtocol.RegisterReadResult(
+                    block.boardId,
+                    block.startReg,
+                    block.byteLength,
+                    block.name,
+                    txPlain,
+                    null,
+                    null,
+                    elapsedMs,
+                    request != null ? request.requestCounter : 0,
+                    request != null ? request.replyCounter : 0,
+                    safeMessage(error)
+            );
+        }
+    }
+
+    private static void sleepQuietly(long millis) {
+        if (millis <= 0L) {
+            return;
+        }
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     CompletableFuture<Void> setHandleRgbColors(byte[] rgb1, byte[] rgb2) {
         if (!authenticated) {
             return failedVoid("车辆尚未完成 Encryption2 认证");
@@ -1760,6 +1977,7 @@ final class VehicleBleClient {
             return;
         }
         byte[] plain;
+        int decodedCounter = 0;
         if (request.initial) {
             plain = encryption.decryptInitial(wire);
         } else {
@@ -1776,6 +1994,7 @@ final class VehicleBleClient {
             }
             highestReceived = decoded.counter;
             counter = Math.max(counter, decoded.counter + 1);
+            decodedCounter = decoded.counter;
             plain = decoded.plain;
         }
         if (plain.length < 7 || plain.length != (plain[2] & 0xFF) + 7) {
@@ -1784,8 +2003,10 @@ final class VehicleBleClient {
         if (request.predicate.matches(plain)) {
             pending = null;
             request.timeout.cancel(false);
+            request.replyCounter = decodedCounter;
             request.future.complete(plain);
         } else if (request.interim != null) {
+            request.replyCounter = decodedCounter;
             request.interim.accept(plain);
         }
     }
@@ -2006,6 +2227,7 @@ final class VehicleBleClient {
         ScheduledFuture<?> timeout;
         JavaConsumer<byte[]> interim;
         int requestCounter;
+        int replyCounter;
         boolean ignoreMacMismatch;
 
         Pending(FramePredicate predicate, boolean initial, BluetoothGatt connection) {

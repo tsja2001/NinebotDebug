@@ -35,11 +35,15 @@ import android.widget.TextView;
 
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -52,6 +56,7 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
     private static final int REQUEST_PICK_DIS_FIRMWARE = 2002;
     private static final int REQUEST_PICK_TFT_FIRMWARE = 2003;
     private static final int REQUEST_WIFI_PERMISSION = 2004;
+    private static final int REQUEST_EXPORT_TELEMETRY_LOG = 2005;
     private static final String FIRMWARE_MZMIX_V1 = "MZMIX2024";
     private static final String FIRMWARE_MZMIX_V2 = "未测试固件";
     private static final String FIRMWARE_MZMAX2025 = "MZMAX2025";
@@ -214,8 +219,11 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
     private Button pBreathColorButton;
     private Button runningLightButton;
     private Button powerDiagnosticButton;
+    private Button telemetryMonitorButton;
     private PowerDiagnosticDialog powerDiagnosticDialog;
     private PowerPeakDialog powerPeakDialog;
+    private VehicleTelemetryDialog telemetryDialog;
+    private TelemetrySessionLogger pendingExportLogger;
     private long powerPeakOpenEpoch;
     private Button pBreathFirmwareButton;
     private LinearLayout lightingSection;
@@ -427,6 +435,23 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
         AppMotion.pressFeedback(model);
         model.setOnClickListener(v -> showFirmwarePopup());
         root.addView(model);
+        root.addView(createSectionLabel("车况监控与日志（只读）"));
+        LinearLayout telemetryCard = AppUi.card(this);
+        telemetryCard.setPadding(dp(14), dp(14), dp(14), dp(14));
+        telemetryMonitorButton = createOperationButton("实时车况与日志\n电池电压电流 · 功率车速 · 全量快照");
+        telemetryMonitorButton.setOnClickListener(v -> showTelemetryMonitor());
+        telemetryMonitorButton.setEnabled(false);
+        addOperation(telemetryCard, telemetryMonitorButton, 0);
+        TextView telemetryHint = AppUi.text(
+                this,
+                "纯只读蓝牙协议（不刷固件/不写车机），支持 MZ3 30 实时电池电机监控、全量寄存器快照和 JSONL 日志导出。",
+                11,
+                AppUi.MUTED
+        );
+        telemetryHint.setPadding(dp(6), dp(8), dp(6), dp(2));
+        telemetryCard.addView(telemetryHint);
+        root.addView(telemetryCard);
+
         lightingSection = AppUi.column(this);
         lightingSection.setVisibility(FIRMWARE_MZMIX_V1.equals(selectedFirmware) ? View.VISIBLE : View.GONE);
         root.addView(lightingSection);
@@ -987,6 +1012,11 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
         }
         if (powerDiagnosticButton != null) {
             powerDiagnosticButton.setEnabled(pBreathReady);
+        }
+        if (telemetryMonitorButton != null) {
+            telemetryMonitorButton.setEnabled(
+                    client.isAuthenticated() && !otaInProgress && !lightCommandInProgress
+            );
         }
         if (pBreathFirmwareButton != null) {
             pBreathFirmwareButton.setEnabled(pBreathReady && hasPBreathFirmwareAsset());
@@ -2386,6 +2416,169 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
         if (dialog != null) dialog.dismiss();
     }
 
+    private void showTelemetryMonitor() {
+        if (!client.isAuthenticated() || otaInProgress || lightCommandInProgress || client.isOtaInProgress()) {
+            status("请先完成车辆认证并等待当前操作结束。");
+            return;
+        }
+        if (telemetryDialog != null || powerDiagnosticDialog != null || powerPeakDialog != null) {
+            return;
+        }
+        String serial = currentIdentity != null ? currentIdentity.serial : "";
+        String prefix = serial != null && serial.length() >= 4 ? serial.substring(0, 4) : "UNKN";
+        String modelName = serial != null ? VehicleModelCatalog.displayName(serial) : null;
+        if (modelName == null || modelName.isEmpty()) {
+            modelName = selectedFirmware;
+        }
+        String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+        String sessionId = prefix + "_" + stamp;
+        File logDir = getExternalFilesDir("telemetry_logs");
+        if (logDir == null) {
+            logDir = new File(getFilesDir(), "telemetry_logs");
+        }
+        File logFile = new File(logDir, "ninebot_telemetry_" + sessionId + ".jsonl");
+        final TelemetrySessionLogger sessionLogger;
+        try {
+            sessionLogger = new TelemetrySessionLogger(logFile, sessionId);
+        } catch (IOException error) {
+            status("无法创建遥测日志文件：" + safeMessage(error));
+            return;
+        }
+        sessionLogger.logSessionStart(
+                BuildConfig.VERSION_NAME,
+                modelName,
+                prefix,
+                client.maskedSerial(),
+                selectedFirmware,
+                client.getNegotiatedMtu()
+        );
+        VehicleTelemetryDialog dialog = new VehicleTelemetryDialog(
+                this,
+                modelName + " (" + prefix + ")",
+                sessionLogger,
+                new VehicleTelemetryDialog.Actions() {
+                    @Override
+                    public java.util.concurrent.CompletableFuture<List<VehicleTelemetryProtocol.RegisterReadResult>> readBlocks(
+                            List<VehicleTelemetryProtocol.ReadBlock> blocks,
+                            int timeoutMs,
+                            boolean fallbackToSingle,
+                            boolean skipSilentSecondaryBoards,
+                            java.util.concurrent.atomic.AtomicBoolean cancelled,
+                            VehicleBleClient.TelemetryBatchListener listener
+                    ) {
+                        lightCommandInProgress = true;
+                        updateConnectionUi(client.isAuthenticated());
+                        java.util.concurrent.CompletableFuture<List<VehicleTelemetryProtocol.RegisterReadResult>> request =
+                                client.readTelemetryBlocks(
+                                        blocks,
+                                        timeoutMs,
+                                        fallbackToSingle,
+                                        skipSilentSecondaryBoards,
+                                        cancelled,
+                                        listener
+                                );
+                        request.whenComplete((reply, failure) -> runOnUiThread(() -> {
+                            lightCommandInProgress = false;
+                            if (!isFinishing() && !isDestroyed()) {
+                                updateConnectionUi(client.isAuthenticated());
+                            }
+                        }));
+                        return request;
+                    }
+
+                    @Override
+                    public int getSessionCounter() {
+                        return client.getSessionCounter();
+                    }
+
+                    @Override
+                    public void requestExportLog(TelemetrySessionLogger activeLogger) {
+                        launchTelemetryLogExport(activeLogger);
+                    }
+                }
+        );
+        telemetryDialog = dialog;
+        dialog.setOnDismissListener(closed -> {
+            if (telemetryDialog == dialog) {
+                telemetryDialog = null;
+            }
+            if (pendingExportLogger == sessionLogger) {
+                pendingExportLogger = null;
+            }
+        });
+        reportView.append("\n\n[TELEMETRY] session started -> " + logFile.getAbsolutePath());
+        dialog.show();
+    }
+
+    private void closeTelemetryMonitor() {
+        VehicleTelemetryDialog dialog = telemetryDialog;
+        telemetryDialog = null;
+        pendingExportLogger = null;
+        if (dialog != null) {
+            dialog.dismiss();
+        }
+    }
+
+    private void launchTelemetryLogExport(TelemetrySessionLogger activeLogger) {
+        if (activeLogger == null) {
+            return;
+        }
+        pendingExportLogger = activeLogger;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_TITLE, activeLogger.getLogFile().getName());
+        try {
+            startActivityForResult(intent, REQUEST_EXPORT_TELEMETRY_LOG);
+        } catch (Exception error) {
+            pendingExportLogger = null;
+            String msg = "无法打开系统文件保存器：" + safeMessage(error);
+            status(msg);
+            if (telemetryDialog != null) {
+                telemetryDialog.notifyExportResult(false, msg);
+            }
+        }
+    }
+
+    private void exportTelemetryLogToUri(Uri uri) {
+        final TelemetrySessionLogger activeLogger = pendingExportLogger;
+        pendingExportLogger = null;
+        if (activeLogger == null || uri == null) {
+            return;
+        }
+        Thread worker = new Thread(() -> {
+            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                if (out == null) {
+                    throw new IOException("无法打开目标文件输出流");
+                }
+                long copied = activeLogger.copyLogTo(out);
+                String msg = String.format(
+                        Locale.US,
+                        "日志已导出（%.1f KB）：%s",
+                        copied / 1024.0,
+                        activeLogger.getLogFile().getName()
+                );
+                runOnUiThread(() -> {
+                    status(msg);
+                    reportView.append("\n[TELEMETRY] " + msg);
+                    if (telemetryDialog != null) {
+                        telemetryDialog.notifyExportResult(true, msg);
+                    }
+                });
+            } catch (Throwable error) {
+                String msg = "日志导出失败：" + safeMessage(error);
+                runOnUiThread(() -> {
+                    status(msg);
+                    if (telemetryDialog != null) {
+                        telemetryDialog.notifyExportResult(false, msg);
+                    }
+                });
+            }
+        }, "telemetry-log-export");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
     private void showPowerPeak() {
         if (!FIRMWARE_MZMIX_V1.equals(selectedFirmware) || !client.isAuthenticated()
                 || otaInProgress || lightCommandInProgress || client.isOtaInProgress()) {
@@ -2882,6 +3075,7 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
         runOnUiThread(() -> {
             if (powerDiagnosticDialog != null) powerDiagnosticDialog.connectionStopped(reason);
             if (powerPeakDialog != null) powerPeakDialog.connectionStopped(reason);
+            if (telemetryDialog != null) telemetryDialog.connectionStopped(reason);
             if (!wifiOtaInProgress) {
                 otaInProgress = false;
             }
@@ -2937,6 +3131,14 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
         pBreathColorButton.setEnabled(pBreathReady);
         runningLightButton.setEnabled(pBreathReady);
         powerDiagnosticButton.setEnabled(pBreathReady);
+        if (telemetryMonitorButton != null) {
+            telemetryMonitorButton.setEnabled(
+                    connected
+                            && client.isAuthenticated()
+                            && !otaInProgress
+                            && !lightCommandInProgress
+            );
+        }
         pBreathFirmwareButton.setEnabled(
                 pBreathReady && hasPBreathFirmwareAsset()
         );
@@ -3192,6 +3394,13 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            if (requestCode == REQUEST_EXPORT_TELEMETRY_LOG) {
+                pendingExportLogger = null;
+            }
+            return;
+        }
+        if (requestCode == REQUEST_EXPORT_TELEMETRY_LOG) {
+            exportTelemetryLogToUri(data.getData());
             return;
         }
         if (requestCode != REQUEST_PICK_DIS_FIRMWARE
@@ -3272,6 +3481,7 @@ public final class VehicleHandshakeActivity extends Activity implements VehicleB
     protected void onDestroy() {
         closePowerDiagnostic();
         closePowerPeak();
+        closeTelemetryMonitor();
         handler.removeCallbacksAndMessages(null);
         if (scanning && adapter != null) {
             try {
